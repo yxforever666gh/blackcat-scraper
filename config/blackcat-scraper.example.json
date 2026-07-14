@@ -15,6 +15,5 @@
   "min_interval_seconds": 8,
   "max_attempts": 3,
   "circuit_breaker_consecutive_failures": 5,
-  "batch_detail_limit": 100,
   "stagnant_search_limit": 2
 }

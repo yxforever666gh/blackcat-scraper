@@ -64,7 +64,6 @@ def load_config(path: str) -> dict[str, Any]:
     config.setdefault("timeout_seconds", 30)
     config.setdefault("max_attempts", 3)
     config.setdefault("circuit_breaker_consecutive_failures", 5)
-    config.setdefault("batch_detail_limit", 100)
     config.setdefault("stagnant_search_limit", 2)
     config.setdefault("headless", False)
     return config
@@ -221,25 +220,8 @@ class StateStore:
               complaint_id TEXT PRIMARY KEY, run_id INTEGER NOT NULL,
               collected_at TEXT NOT NULL, payload_json TEXT NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS detail_batches (
-              batch_id INTEGER PRIMARY KEY, batch_number INTEGER NOT NULL UNIQUE,
-              profile_name TEXT NOT NULL, run_id INTEGER NOT NULL UNIQUE,
-              status TEXT NOT NULL, request_interval_seconds REAL NOT NULL,
-              assigned_at TEXT NOT NULL, started_at TEXT, ended_at TEXT,
-              captured_count INTEGER NOT NULL DEFAULT 0,
-              permanent_failed_count INTEGER NOT NULL DEFAULT 0,
-              note TEXT
-            );
-            CREATE TABLE IF NOT EXISTS detail_batch_tasks (
-              batch_id INTEGER NOT NULL, complaint_id TEXT NOT NULL,
-              status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-              last_error_type TEXT, last_error_detail TEXT, updated_at TEXT NOT NULL,
-              PRIMARY KEY(batch_id, complaint_id)
-            );
             CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, updated_at);
             CREATE INDEX IF NOT EXISTS idx_raw_details_run ON raw_details(run_id, complaint_id);
-            CREATE INDEX IF NOT EXISTS idx_detail_batches_profile ON detail_batches(profile_name,status,batch_number);
-            CREATE INDEX IF NOT EXISTS idx_detail_batch_tasks_status ON detail_batch_tasks(batch_id,status,updated_at);
             CREATE INDEX IF NOT EXISTS idx_query_assignments_profile ON query_assignments(run_id,profile_name,status,assignment_id);
             CREATE UNIQUE INDEX IF NOT EXISTS idx_query_assignments_active_keyword
               ON query_assignments(keyword) WHERE status IN ('assigned','running');
@@ -251,7 +233,28 @@ class StateStore:
         # Preserve prior analysis labels as history, but make old real records collection-complete.
         self.conn.execute("UPDATE tasks SET status='captured', updated_at=? WHERE status IN ('accepted','excluded')", (utcnow(),))
         self.conn.execute("UPDATE complaints SET collected_at=updated_at WHERE collected_at IS NULL AND classification IS NOT NULL")
+        self._remove_legacy_detail_batch_schema()
         self.conn.commit()
+
+    def _remove_legacy_detail_batch_schema(self) -> None:
+        """Drop the pre-1.1 detail allocation tables after terminal-state validation."""
+        tables = {
+            row[0]
+            for row in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('detail_batches','detail_batch_tasks')"
+            )
+        }
+        if "detail_batches" not in tables:
+            return
+        active = int(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM detail_batches WHERE status IN ('assigned','running','blocked')"
+            ).fetchone()[0]
+        )
+        if active:
+            raise RuntimeError("cannot migrate while legacy detail allocations are active")
+        self.conn.execute("DROP TABLE IF EXISTS detail_batch_tasks")
+        self.conn.execute("DROP TABLE IF EXISTS detail_batches")
 
     def close(self) -> None:
         self.conn.close()
@@ -276,215 +279,15 @@ class StateStore:
             )
 
     def recover_stale_fetching(self) -> int:
+        now = utcnow()
         with self.conn:
-            cursor = self.conn.execute("UPDATE tasks SET status='retryable_failed',updated_at=? WHERE status='fetching'", (utcnow(),))
+            cursor = self.conn.execute("UPDATE tasks SET status='retryable_failed',updated_at=? WHERE status='fetching'", (now,))
+            self.conn.execute(
+                """UPDATE runs SET status='interrupted',ended_at=?,note='recovered_stale_fetching'
+                   WHERE status='running' AND command IN ('fetch','resume','dual-fetch')""",
+                (now,),
+            )
         return cursor.rowcount
-
-    def recover_open_detail_batches(self) -> int:
-        """Return unfinished dual-worker assignments to the general retry queue.
-
-        A batch assignment is an audit record rather than a lock forever.  On a
-        new dual run, unfinished work is marked requeued before a fresh atomic
-        allocation.  Captured and permanent failures are deliberately left as
-        they are.
-        """
-        now = utcnow()
-        with self.conn:
-            batch_rows = self.conn.execute(
-                "SELECT batch_id,run_id FROM detail_batches WHERE status IN ('assigned','running','blocked','interrupted')"
-            ).fetchall()
-            if not batch_rows:
-                return 0
-            batch_ids = [int(row["batch_id"]) for row in batch_rows]
-            placeholders = ",".join("?" for _ in batch_ids)
-            complaint_rows = self.conn.execute(
-                f"SELECT complaint_id FROM detail_batch_tasks WHERE batch_id IN ({placeholders}) AND status IN ('assigned','fetching','retryable_failed')",
-                tuple(batch_ids),
-            ).fetchall()
-            complaint_ids = [row["complaint_id"] for row in complaint_rows]
-            self.conn.execute(
-                f"UPDATE detail_batch_tasks SET status='requeued',updated_at=? WHERE batch_id IN ({placeholders}) AND status IN ('assigned','fetching','retryable_failed')",
-                (now, *batch_ids),
-            )
-            if complaint_ids:
-                task_placeholders = ",".join("?" for _ in complaint_ids)
-                self.conn.execute(
-                    f"UPDATE tasks SET status='retryable_failed',updated_at=? WHERE complaint_id IN ({task_placeholders}) AND status IN ('assigned','fetching','retryable_failed','blocked')",
-                    (now, *complaint_ids),
-                )
-            self.conn.execute(
-                f"UPDATE detail_batches SET status='interrupted',ended_at=?,note='recovered_before_new_dual_run' WHERE batch_id IN ({placeholders})",
-                (now, *batch_ids),
-            )
-            self.conn.execute(
-                f"UPDATE runs SET ended_at=?,status='interrupted',note='recovered_before_new_dual_run' WHERE run_id IN ({','.join('?' for _ in batch_rows)}) AND status='running'",
-                (now, *(int(row["run_id"]) for row in batch_rows)),
-            )
-        return len(complaint_ids)
-
-    def allocate_detail_batches(
-        self,
-        profile_names: list[str],
-        batch_size: int,
-        request_interval_seconds: float,
-        config: dict[str, Any],
-    ) -> list[sqlite3.Row]:
-        """Atomically preallocate all current runnable URLs in alternating batches."""
-        if len(profile_names) != 2 or len(set(profile_names)) != 2:
-            raise ValueError("dual collection requires exactly two distinct profiles")
-        allocated: list[int] = []
-        now = utcnow()
-        safe_config = {key: value for key, value in config.items() if key != "storage_state_path"}
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            next_number = int(self.conn.execute("SELECT COALESCE(MAX(batch_number),0)+1 FROM detail_batches").fetchone()[0])
-            while True:
-                rows = self.conn.execute(
-                    """
-                    SELECT t.complaint_id,t.url FROM tasks t
-                    WHERE t.status IN ('queued','retryable_failed')
-                      AND NOT EXISTS (
-                        SELECT 1 FROM detail_batch_tasks dbt
-                        WHERE dbt.complaint_id=t.complaint_id
-                          AND dbt.status IN ('assigned','fetching','retryable_failed')
-                      )
-                    ORDER BY t.updated_at,t.complaint_id LIMIT ?
-                    """,
-                    (batch_size,),
-                ).fetchall()
-                if not rows:
-                    break
-                profile_name = profile_names[(next_number - 1) % 2]
-                run_cursor = self.conn.execute(
-                    "INSERT INTO runs(command,started_at,status,config_json,note) VALUES(?,?,?,?,?)",
-                    ("dual-existing", now, "running", json.dumps(safe_config, ensure_ascii=False), f"batch_number={next_number};profile={profile_name}"),
-                )
-                run_id = int(run_cursor.lastrowid)
-                batch_cursor = self.conn.execute(
-                    """INSERT INTO detail_batches(batch_number,profile_name,run_id,status,request_interval_seconds,assigned_at)
-                       VALUES(?,?,?,?,?,?)""",
-                    (next_number, profile_name, run_id, "assigned", request_interval_seconds, now),
-                )
-                batch_id = int(batch_cursor.lastrowid)
-                for row in rows:
-                    complaint_id = row["complaint_id"]
-                    self.conn.execute(
-                        "UPDATE tasks SET status='assigned',last_error_type=NULL,last_error_detail=NULL,updated_at=? WHERE complaint_id=?",
-                        (now, complaint_id),
-                    )
-                    self.conn.execute(
-                        "INSERT INTO detail_batch_tasks(batch_id,complaint_id,status,updated_at) VALUES(?,?,?,?)",
-                        (batch_id, complaint_id, "assigned", now),
-                    )
-                allocated.append(batch_id)
-                next_number += 1
-            self.conn.commit()
-        except Exception:
-            self.conn.rollback()
-            raise
-        return self.detail_batches_by_ids(allocated)
-
-    def detail_batches_by_ids(self, batch_ids: list[int]) -> list[sqlite3.Row]:
-        if not batch_ids:
-            return []
-        placeholders = ",".join("?" for _ in batch_ids)
-        return self.conn.execute(
-            f"SELECT * FROM detail_batches WHERE batch_id IN ({placeholders}) ORDER BY batch_number",
-            tuple(batch_ids),
-        ).fetchall()
-
-    def detail_batches_for_profile(self, profile_name: str) -> list[sqlite3.Row]:
-        return self.conn.execute(
-            "SELECT * FROM detail_batches WHERE profile_name=? AND status='assigned' ORDER BY batch_number",
-            (profile_name,),
-        ).fetchall()
-
-    def begin_detail_batch(self, batch_id: int) -> sqlite3.Row:
-        now = utcnow()
-        with self.conn:
-            self.conn.execute(
-                "UPDATE detail_batches SET status='running',started_at=COALESCE(started_at,?) WHERE batch_id=? AND status='assigned'",
-                (now, batch_id),
-            )
-        row = self.conn.execute("SELECT * FROM detail_batches WHERE batch_id=?", (batch_id,)).fetchone()
-        if row is None or row["status"] != "running":
-            raise RuntimeError("detail_batch_not_runnable")
-        return row
-
-    def claim_detail_batch_task(self, batch_id: int) -> sqlite3.Row | None:
-        """Claim one task from a worker's own batch under an immediate transaction."""
-        now = utcnow()
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            row = self.conn.execute(
-                """SELECT t.complaint_id,t.url,dbt.attempts FROM detail_batch_tasks dbt
-                   JOIN tasks t ON t.complaint_id=dbt.complaint_id
-                   WHERE dbt.batch_id=? AND dbt.status IN ('assigned','retryable_failed')
-                   ORDER BY dbt.updated_at,dbt.complaint_id LIMIT 1""",
-                (batch_id,),
-            ).fetchone()
-            if row is not None:
-                self.conn.execute(
-                    "UPDATE detail_batch_tasks SET status='fetching',attempts=attempts+1,updated_at=? WHERE batch_id=? AND complaint_id=?",
-                    (now, batch_id, row["complaint_id"]),
-                )
-                self.conn.execute(
-                    "UPDATE tasks SET status='fetching',attempts=attempts+1,updated_at=? WHERE complaint_id=?",
-                    (now, row["complaint_id"]),
-                )
-            self.conn.commit()
-        except Exception:
-            self.conn.rollback()
-            raise
-        return row
-
-    def finish_detail_batch(self, batch_id: int, status: str, note: str = "") -> sqlite3.Row:
-        now = utcnow()
-        with self.conn:
-            counts = self.conn.execute(
-                "SELECT status,COUNT(*) AS n FROM detail_batch_tasks WHERE batch_id=? GROUP BY status", (batch_id,)
-            ).fetchall()
-            by_status = {row["status"]: int(row["n"]) for row in counts}
-            row = self.conn.execute("SELECT run_id FROM detail_batches WHERE batch_id=?", (batch_id,)).fetchone()
-            if row is None:
-                raise RuntimeError("detail_batch_missing")
-            self.conn.execute(
-                """UPDATE detail_batches SET status=?,ended_at=?,captured_count=?,permanent_failed_count=?,note=? WHERE batch_id=?""",
-                (status, now, by_status.get("captured", 0), by_status.get("permanent_failed", 0), note[:1000], batch_id),
-            )
-            self.conn.execute(
-                "UPDATE runs SET ended_at=?,status=?,note=? WHERE run_id=?",
-                (now, status, note[:1000], int(row["run_id"])),
-            )
-        return self.conn.execute("SELECT * FROM detail_batches WHERE batch_id=?", (batch_id,)).fetchone()
-
-    def fail_detail_batch_task(
-        self, batch_id: int, complaint_id: str, error_type: str, detail: str, max_attempts: int, blocked: bool = False
-    ) -> str:
-        row = self.conn.execute(
-            "SELECT attempts FROM detail_batch_tasks WHERE batch_id=? AND complaint_id=?", (batch_id, complaint_id)
-        ).fetchone()
-        attempts = int(row["attempts"]) if row else max_attempts
-        status = "blocked" if blocked else ("permanent_failed" if attempts >= max_attempts else "retryable_failed")
-        now = utcnow()
-        with self.conn:
-            self.conn.execute(
-                """UPDATE detail_batch_tasks SET status=?,last_error_type=?,last_error_detail=?,updated_at=?
-                   WHERE batch_id=? AND complaint_id=?""",
-                (status, error_type, detail[:1000], now, batch_id, complaint_id),
-            )
-            self.conn.execute(
-                "UPDATE tasks SET status=?,last_error_type=?,last_error_detail=?,updated_at=? WHERE complaint_id=?",
-                (status, error_type, detail[:1000], now, complaint_id),
-            )
-        return status
-
-    def mark_detail_batch_blocked(self, batch_id: int, note: str) -> None:
-        with self.conn:
-            self.conn.execute("UPDATE detail_batches SET status='blocked',note=? WHERE batch_id=?", (note[:1000], batch_id))
-
-    def detail_batch_for_run(self, run_id: int) -> sqlite3.Row | None:
-        return self.conn.execute("SELECT * FROM detail_batches WHERE run_id=?", (run_id,)).fetchone()
 
     def add_candidate(self, run_id: int, keyword: str, complaint_id: str, url: str) -> bool:
         now = utcnow()
@@ -526,7 +329,7 @@ class StateStore:
         last_visible_complaint_id: str | None,
         source: str = "live_page",
     ) -> None:
-        """Persist the last confirmed normal search tab for the next batch.
+        """Persist the last confirmed normal search tab for the next run.
 
         Blackcat's signed load-more flow cannot safely jump directly to a page.
         The checkpoint therefore records the UI position for validation while a
@@ -594,7 +397,7 @@ class StateStore:
 
         Search results may shrink while a run is paused.  Preserve the highest
         historical confirmed page instead of moving it backwards, while making
-        the query terminal so a future batch does not replay it again.
+        the query terminal so a future run does not replay it again.
         """
         with self.conn:
             self.conn.execute(
@@ -734,14 +537,24 @@ class StateStore:
             ).fetchone()[0]
         )
 
-    def claim_tasks(self, limit: int) -> list[sqlite3.Row]:
-        with self.conn:
-            rows = self.conn.execute(
-                "SELECT * FROM tasks WHERE status IN ('queued','retryable_failed') ORDER BY updated_at LIMIT ?", (limit,)
-            ).fetchall()
-            for row in rows:
-                self.conn.execute("UPDATE tasks SET status='fetching',attempts=attempts+1,updated_at=? WHERE complaint_id=?", (utcnow(), row["complaint_id"]))
-        return rows
+    def claim_task(self) -> sqlite3.Row | None:
+        """Atomically claim exactly one runnable detail URL."""
+        now = utcnow()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.conn.execute(
+                "SELECT * FROM tasks WHERE status IN ('queued','retryable_failed') ORDER BY updated_at,complaint_id LIMIT 1"
+            ).fetchone()
+            if row is not None:
+                self.conn.execute(
+                    "UPDATE tasks SET status='fetching',attempts=attempts+1,updated_at=? WHERE complaint_id=?",
+                    (now, row["complaint_id"]),
+                )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return row
 
     def store_record(self, run_id: int, record: dict[str, str]) -> None:
         now = utcnow()
@@ -763,8 +576,7 @@ class StateStore:
         page_text: str,
         public_status: str,
         enterprise_reply: str,
-        batch_id: int | None = None,
-    ) -> None:
+    ) -> str:
         """Persist only redacted page facts; no analytical field extraction."""
         now = utcnow()
         matched_terms = [row[0] for row in self.conn.execute("SELECT keyword FROM query_hits WHERE complaint_id=? ORDER BY keyword", (complaint_id,))]
@@ -790,20 +602,13 @@ class StateStore:
                 (payload["title"], payload["page_text"], payload["public_status_text"], payload["enterprise_reply_text"], now, now, complaint_id),
             )
             self.conn.execute("UPDATE tasks SET status='captured',last_error_type=NULL,last_error_detail=NULL,updated_at=? WHERE complaint_id=?", (now, complaint_id))
-            if batch_id is not None:
-                self.conn.execute(
-                    """UPDATE detail_batch_tasks SET status='captured',last_error_type=NULL,last_error_detail=NULL,updated_at=?
-                       WHERE batch_id=? AND complaint_id=?""",
-                    (now, batch_id, complaint_id),
-                )
             self.conn.execute("INSERT INTO events(run_id,complaint_id,event_type,detail,created_at) VALUES(?,?,?,?,?)", (run_id, complaint_id, "captured", "raw_detail_saved", now))
+        return payload_json
 
-    def raw_details_for_run(self, run_id: int) -> list[sqlite3.Row]:
-        return self.conn.execute("SELECT complaint_id,payload_json FROM raw_details WHERE run_id=? ORDER BY complaint_id", (run_id,)).fetchall()
-
-    def latest_raw_run(self) -> int | None:
-        row = self.conn.execute("SELECT run_id FROM raw_details ORDER BY collected_at DESC LIMIT 1").fetchone()
-        return int(row[0]) if row else None
+    def raw_details(self) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT complaint_id,payload_json,collected_at FROM raw_details ORDER BY collected_at,complaint_id"
+        ).fetchall()
 
     def reset_raw_state(self) -> int:
         """Keep discovered URLs/progress while discarding all captured detail content."""
@@ -811,8 +616,6 @@ class StateStore:
         with self.conn:
             count = int(self.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
             self.conn.execute("DELETE FROM raw_details")
-            self.conn.execute("DELETE FROM detail_batch_tasks")
-            self.conn.execute("DELETE FROM detail_batches")
             self.conn.execute("DELETE FROM query_assignments")
             self.conn.execute("DELETE FROM events")
             self.conn.execute("DELETE FROM runs")
@@ -864,7 +667,7 @@ class StateStore:
         return self.conn.execute("SELECT * FROM search_tab_checkpoints ORDER BY keyword").fetchall()
 
     def stats(self) -> dict[str, int]:
-        values = {name: 0 for name in ("queued", "assigned", "fetching", "captured", "retryable_failed", "permanent_failed", "blocked")}
+        values = {name: 0 for name in ("queued", "fetching", "captured", "retryable_failed", "permanent_failed", "blocked")}
         for row in self.conn.execute("SELECT status,COUNT(*) AS n FROM tasks GROUP BY status"):
             values[row["status"]] = int(row["n"])
         values["complaints"] = int(self.conn.execute("SELECT COUNT(*) FROM complaints").fetchone()[0])
@@ -881,6 +684,102 @@ class LiveSearch:
     loaded_page: int = 0
     seen_visible: set[str] = field(default_factory=set)
     page_pending: bool = True
+
+
+@dataclass
+class CaptureQuota:
+    """A success quota shared by one or more streaming workers."""
+
+    limit: int
+    captured: int = 0
+    reserved: int = 0
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    async def reserve(self) -> bool:
+        async with self.lock:
+            if self.captured + self.reserved >= self.limit:
+                return False
+            self.reserved += 1
+            return True
+
+    async def commit(self) -> None:
+        async with self.lock:
+            self.reserved -= 1
+            self.captured += 1
+
+    async def release(self) -> None:
+        async with self.lock:
+            self.reserved = max(0, self.reserved - 1)
+
+
+class StreamingDetailWriter:
+    """Maintain one crash-repairable JSONL file for every captured detail."""
+
+    def __init__(self, store: StateStore, output_dir: Path, config: dict[str, Any]):
+        self.store = store
+        self.output_dir = output_dir
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.path = output_dir / "iphone16_details.jsonl"
+        self.manifest_path = output_dir / "iphone16_details.manifest.json"
+        self.config = {key: value for key, value in config.items() if key != "storage_state_path"}
+        self.lock = asyncio.Lock()
+        self.digest = hashlib.sha256()
+        self.count = 0
+        self.ids: set[str] = set()
+
+    def _write_manifest_locked(self) -> None:
+        payload = {
+            "record_version": 1,
+            "generated_at": utcnow(),
+            "record_count": self.count,
+            "sha256": self.digest.hexdigest(),
+            "config": self.config,
+        }
+        partial = self.manifest_path.with_suffix(".json.partial")
+        partial.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        partial.replace(self.manifest_path)
+
+    async def reconcile(self) -> int:
+        """Rebuild from SQLite so a prior crash cannot leave JSONL behind state."""
+        async with self.lock:
+            partial = self.path.with_suffix(".jsonl.partial")
+            digest = hashlib.sha256()
+            ids: set[str] = set()
+            rows = self.store.raw_details()
+            with partial.open("wb") as fh:
+                for row in rows:
+                    payload = json.loads(row["payload_json"])
+                    complaint_id = str(payload["complaint_id"])
+                    if complaint_id in ids:
+                        raise RuntimeError(f"duplicate raw detail in SQLite: {complaint_id}")
+                    ids.add(complaint_id)
+                    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+                    fh.write(line)
+                    digest.update(line)
+                fh.flush()
+                __import__("os").fsync(fh.fileno())
+            partial.replace(self.path)
+            self.digest, self.ids, self.count = digest, ids, len(ids)
+            self._write_manifest_locked()
+            return self.count
+
+    async def append(self, payload_json: str) -> bool:
+        """Append and fsync one committed SQLite record under a shared lock."""
+        payload = json.loads(payload_json)
+        complaint_id = str(payload["complaint_id"])
+        line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        async with self.lock:
+            if complaint_id in self.ids:
+                return False
+            with self.path.open("ab") as fh:
+                fh.write(line)
+                fh.flush()
+                __import__("os").fsync(fh.fileno())
+            self.ids.add(complaint_id)
+            self.count += 1
+            self.digest.update(line)
+            self._write_manifest_locked()
+            return True
 
 
 class Collector:
@@ -939,15 +838,6 @@ class Collector:
         await context.close()
         await browser.close()
         await playwright.stop()
-
-    async def open_continuous(self) -> tuple[Any, Browser, BrowserContext, Page, Page]:
-        """Open one browser context with independent search and detail tabs."""
-        playwright, browser, context, search_page = await self.open()
-        detail_page = await context.new_page()
-        return playwright, browser, context, search_page, detail_page
-
-    async def close_continuous(self, opened: tuple[Any, Browser, BrowserContext, Page, Page]) -> None:
-        await self.close(opened[:4])
 
     async def login_check(self) -> None:
         opened = await self.open()
@@ -1112,13 +1002,13 @@ class Collector:
         page_budget: int | None,
         stop_event: asyncio.Event | None = None,
     ) -> int:
-        """Continue discovery on the existing search tab, never replacing it between batches."""
+        """Continue discovery on the existing search tab without replacing it."""
         configured = list(keywords)
         if self.live_search is None:
             self.live_search = LiveSearch(configured)
         state = self.live_search
         if state.keywords != configured:
-            raise ValueError("continuous_keywords_changed")
+            raise ValueError("live_search_keywords_changed")
         total_new = pages_used = 0
         while state.index < len(state.keywords):
             if stop_event is not None and stop_event.is_set():
@@ -1207,77 +1097,22 @@ class Collector:
                 state.index += 1
         return total_new
 
-    async def fetch(self, limit: int) -> int:
-        tasks = self.store.claim_tasks(limit)
-        if not tasks:
-            return 0
-        opened = await self.open()
-        captured = 0
-        try:
-            page = opened[3]
-            for task in tasks:
-                complaint_id, url = task["complaint_id"], task["url"]
-                try:
-                    await self.goto(page, url)
-                    title = await page.locator("h1, h2, .complaint-title").first.inner_text(timeout=self.timeout)
-                    content = page.locator(".ts-d-cont")
-                    text = "\n".join(await content.all_inner_texts()) if await content.count() else await page.locator("body").inner_text(timeout=self.timeout)
-                    if not title.strip() or len(text.strip()) < 1:
-                        raise CollectionBlocked("detail_parser_structure_mismatch")
-                    statuses = [item.strip() for item in await page.locator(".ts-d-user .u-status").all_inner_texts() if item.strip()]
-                    replies = [item.strip() for item in await page.locator(".ts-reply").all_inner_texts() if item.strip()]
-                    self.store.store_raw_detail(self.run_id, complaint_id, url, title, text, "\n".join(statuses), "\n".join(replies))
-                    captured += 1
-                except CollectionBlocked as exc:
-                    self.store.fail_task(self.run_id, complaint_id, "access_or_structure_block", str(exc), int(self.config["max_attempts"]), blocked=True)
-                    raise
-                except Exception as exc:
-                    state = self.store.fail_task(self.run_id, complaint_id, type(exc).__name__, str(exc), int(self.config["max_attempts"]))
-                    logging.warning("detail task %s -> %s", complaint_id, state)
-                    self.failures += 1
-                    if self.failures >= int(self.config["circuit_breaker_consecutive_failures"]):
-                        raise CollectionBlocked("circuit_open")
-                    await asyncio.sleep(min(30, 2 ** max(1, self.failures)))
-        finally:
-            await self.close(opened)
-        return captured
-
-    async def fetch_on_page(self, page: Page, limit: int) -> int:
-        """Fetch one logical batch without closing the long-lived browser."""
-        tasks = self.store.claim_tasks(limit)
-        captured = 0
-        for task in tasks:
-            complaint_id, url = task["complaint_id"], task["url"]
-            try:
-                await self.goto(page, url)
-                title = await page.locator("h1, h2, .complaint-title").first.inner_text(timeout=self.timeout)
-                content = page.locator(".ts-d-cont")
-                text = "\n".join(await content.all_inner_texts()) if await content.count() else await page.locator("body").inner_text(timeout=self.timeout)
-                if not title.strip() or not text.strip():
-                    raise CollectionBlocked("detail_parser_structure_mismatch")
-                statuses = [item.strip() for item in await page.locator(".ts-d-user .u-status").all_inner_texts() if item.strip()]
-                replies = [item.strip() for item in await page.locator(".ts-reply").all_inner_texts() if item.strip()]
-                self.store.store_raw_detail(self.run_id, complaint_id, url, title, text, "\n".join(statuses), "\n".join(replies))
-                captured += 1
-            except CollectionBlocked as exc:
-                self.store.fail_task(self.run_id, complaint_id, "access_or_structure_block", str(exc), int(self.config["max_attempts"]), blocked=True)
-                raise
-            except Exception as exc:
-                state = self.store.fail_task(self.run_id, complaint_id, type(exc).__name__, str(exc), int(self.config["max_attempts"]))
-                logging.warning("detail task %s -> %s", complaint_id, state)
-                self.failures += 1
-                if self.failures >= int(self.config["circuit_breaker_consecutive_failures"]):
-                    raise CollectionBlocked("circuit_open")
-                await asyncio.sleep(min(30, 2 ** max(1, self.failures)))
-        return captured
-
-    async def fetch_detail_batch(self, page: Page, batch_id: int, stop_event: asyncio.Event) -> int:
-        """Fetch only tasks preassigned to one authenticated dual-worker batch."""
+    async def fetch_streaming(
+        self,
+        page: Page,
+        writer: StreamingDetailWriter,
+        quota: CaptureQuota,
+        stop_event: asyncio.Event,
+    ) -> int:
+        """Claim, capture and durably append one detail at a time."""
         captured = 0
         while not stop_event.is_set():
-            task = self.store.claim_detail_batch_task(batch_id)
+            if not await quota.reserve():
+                break
+            task = self.store.claim_task()
             if task is None:
-                return captured
+                await quota.release()
+                break
             complaint_id, url = task["complaint_id"], task["url"]
             try:
                 await self.goto(page, url)
@@ -1288,79 +1123,54 @@ class Collector:
                     raise CollectionBlocked("detail_parser_structure_mismatch")
                 statuses = [item.strip() for item in await page.locator(".ts-d-user .u-status").all_inner_texts() if item.strip()]
                 replies = [item.strip() for item in await page.locator(".ts-reply").all_inner_texts() if item.strip()]
-                self.store.store_raw_detail(
-                    self.run_id, complaint_id, url, title, text, "\n".join(statuses), "\n".join(replies), batch_id=batch_id
+                payload_json = self.store.store_raw_detail(
+                    self.run_id, complaint_id, url, title, text, "\n".join(statuses), "\n".join(replies)
                 )
-                captured += 1
             except CollectionBlocked as exc:
-                self.store.fail_detail_batch_task(
-                    batch_id, complaint_id, "access_or_structure_block", str(exc), int(self.config["max_attempts"]), blocked=True
+                self.store.fail_task(
+                    self.run_id,
+                    complaint_id,
+                    "access_or_structure_block",
+                    str(exc),
+                    int(self.config["max_attempts"]),
+                    blocked=True,
                 )
-                self.store.mark_detail_batch_blocked(batch_id, str(exc))
+                await quota.release()
                 stop_event.set()
                 raise
             except Exception as exc:
-                state = self.store.fail_detail_batch_task(
-                    batch_id, complaint_id, type(exc).__name__, str(exc), int(self.config["max_attempts"])
+                state = self.store.fail_task(
+                    self.run_id, complaint_id, type(exc).__name__, str(exc), int(self.config["max_attempts"])
                 )
-                logging.warning("dual detail task %s -> %s", complaint_id, state)
+                await quota.release()
+                logging.warning("detail task %s -> %s", complaint_id, state)
                 self.failures += 1
                 if self.failures >= int(self.config["circuit_breaker_consecutive_failures"]):
-                    self.store.mark_detail_batch_blocked(batch_id, "circuit_open")
                     stop_event.set()
                     raise CollectionBlocked("circuit_open")
                 await asyncio.sleep(min(30, 2 ** max(1, self.failures)))
+                continue
+            try:
+                await writer.append(payload_json)
+            except Exception as exc:
+                await quota.release()
+                stop_event.set()
+                raise CollectionBlocked(f"detail_output_write_failed:{type(exc).__name__}") from exc
+            await quota.commit()
+            captured += 1
+            self.failures = 0
         return captured
 
 
-def export_raw(store: StateStore, output_dir: Path, run_id: int, config: dict[str, Any]) -> None:
-    raw_dir = output_dir / "raw_batches"
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    target = raw_dir / f"iPhone16_raw_batch_{run_id}.jsonl"
-    partial = target.with_suffix(".jsonl.partial")
-    digest = hashlib.sha256()
-    rows = store.raw_details_for_run(run_id)
-    batch = store.detail_batch_for_run(run_id)
-    batch_metadata: dict[str, Any] = {}
-    if batch is not None:
-        batch_metadata = {
-            "run_id": run_id,
-            "batch_number": int(batch["batch_number"]),
-            "profile_name": batch["profile_name"],
-            "request_interval_seconds": float(batch["request_interval_seconds"]),
-        }
-    with partial.open("wb") as fh:
-        for row in rows:
-            payload = json.loads(row["payload_json"])
-            payload.update(batch_metadata)
-            line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
-            fh.write(line)
-            digest.update(line)
-        fh.flush()
-        __import__("os").fsync(fh.fileno())
-    partial.replace(target)
-    manifest = {
-        "record_version": 1,
-        "run_id": run_id,
-        "generated_at": utcnow(),
-        "record_count": len(rows),
-        "sha256": digest.hexdigest(),
-        "task_statuses": store.stats(),
-        "config": {key: value for key, value in config.items() if key != "storage_state_path"},
-    }
-    if batch is not None:
-        manifest["batch_number"] = int(batch["batch_number"])
-        manifest["profile_name"] = batch["profile_name"]
-        manifest["request_interval_seconds"] = float(batch["request_interval_seconds"])
-        manifest["batch_status"] = batch["status"]
-    (raw_dir / f"iPhone16_raw_batch_{run_id}.manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
-def export_urls(store: StateStore, output_dir: Path, run_id: int, config: dict[str, Any]) -> tuple[Path, Path]:
+def export_urls(
+    store: StateStore,
+    output_dir: Path,
+    config: dict[str, Any],
+    run_id: int | None = None,
+) -> tuple[Path, Path]:
     """Atomically export the current globally deduplicated URL inventory."""
-    url_dir = output_dir / "url_batches"
-    url_dir.mkdir(parents=True, exist_ok=True)
-    target = url_dir / f"iPhone16_urls_run_{run_id}.jsonl"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    target = output_dir / "iphone16_urls.jsonl"
     partial = target.with_suffix(".jsonl.partial")
     digest = hashlib.sha256()
     rows = store.url_rows()
@@ -1382,16 +1192,17 @@ def export_urls(store: StateStore, output_dir: Path, run_id: int, config: dict[s
     progress = [dict(row) for row in store.progress_rows()]
     manifest = {
         "record_version": 1,
-        "run_id": run_id,
         "generated_at": utcnow(),
         "record_count": len(rows),
-        "new_url_count": store.new_url_count_for_run(run_id),
+        "new_url_count": store.new_url_count_for_run(run_id) if run_id is not None else 0,
         "sha256": digest.hexdigest(),
         "query_progress": progress,
         "config": {key: value for key, value in config.items() if key != "storage_state_path"},
     }
-    manifest_path = url_dir / f"iPhone16_urls_run_{run_id}.manifest.json"
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    manifest_path = output_dir / "iphone16_urls.manifest.json"
+    manifest_partial = manifest_path.with_suffix(".json.partial")
+    manifest_partial.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    manifest_partial.replace(manifest_path)
     return target, manifest_path
 
 
@@ -1401,81 +1212,13 @@ def purge_derived_outputs(output_dir: Path) -> None:
     for path in output_dir.iterdir():
         if path.name in {"collection_state.sqlite3", "collection_state.sqlite3-wal", "collection_state.sqlite3-shm"}:
             continue
-        if path.is_dir() and path.name == "raw_batches":
+        if path.is_dir() and path.name in {"raw_batches", "url_batches"}:
             shutil.rmtree(path)
-        elif path.is_file() and path.suffix.lower() in {".csv", ".md", ".log", ".jsonl", ".json"}:
+        elif path.is_file() and (
+            path.name.startswith("iphone16_details.")
+            or path.suffix.lower() in {".csv", ".md", ".log"}
+        ):
             path.unlink()
-
-
-async def run_continuous(args: argparse.Namespace, config: dict[str, Any], store: StateStore, output_dir: Path) -> int:
-    """Run several logical batches in one browser session with two tabs."""
-    recovered = store.recover_stale_fetching()
-    keywords = [args.keyword] if args.keyword else list(config["keywords"])
-    limit = int(args.limit or config["batch_detail_limit"])
-    if not 1 <= limit <= int(config["batch_detail_limit"]):
-        raise ValueError("--limit 必须在 1 到 batch_detail_limit 之间")
-    if int(args.detail_batches) < 1:
-        raise ValueError("--detail-batches 必须至少为 1")
-    if args.reset_progress:
-        reset_run = store.start_run("continuous", config)
-        for keyword in keywords:
-            store.reset_progress(keyword)
-            store.event(reset_run, "progress_reset", keyword)
-        store.end_run(reset_run, "completed", "progress_reset")
-    collector = Collector(config, store, 0)
-    opened = await collector.open_continuous()
-    active_run: int | None = None
-    try:
-        for batch_number in range(1, int(args.detail_batches) + 1):
-            if args.existing_only and store.runnable_task_count() == 0:
-                break
-            active_run = store.start_run("continuous", config)
-            collector.run_id = active_run
-            if recovered:
-                store.event(active_run, "stale_fetching_recovered", str(recovered))
-                recovered = 0
-            if args.existing_only:
-                store.event(active_run, "discovery_skipped", "existing_only=1")
-                logging.info("continuous discovery skipped: existing-only mode")
-            elif store.runnable_task_count() < limit:
-                discovered = await collector.discover_on_live_page(opened[3], keywords, args.page_budget)
-                logging.info("continuous discovery: %s new global IDs", discovered)
-            else:
-                store.event(active_run, "discovery_deferred", f"runnable_tasks={store.runnable_task_count()};limit={limit};continuous=1")
-                logging.info("continuous discovery deferred: queued detail batch available")
-            captured = await collector.fetch_on_page(opened[4], limit)
-            export_raw(store, output_dir, active_run, config)
-            store.end_run(active_run, "completed", f"continuous_batch={batch_number};captured={captured}")
-            logging.info("continuous batch %s complete: captured=%s", batch_number, captured)
-            active_run = None
-            if args.existing_only and store.runnable_task_count() == 0:
-                break
-            if store.runnable_task_count() == 0 and not store.pending_keywords(keywords):
-                break
-        return 0
-    except CollectionBlocked as exc:
-        if active_run is not None:
-            export_raw(store, output_dir, active_run, config)
-            store.event(active_run, "blocked", str(exc))
-            store.end_run(active_run, "blocked", str(exc))
-        logging.error("continuous collection stopped safely: %s", exc)
-        return 2
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        if active_run is not None:
-            export_raw(store, output_dir, active_run, config)
-            store.event(active_run, "interrupted", "manual_interrupt")
-            store.end_run(active_run, "interrupted", "manual_interrupt")
-        logging.warning("continuous collection interrupted; queued work remains resumable")
-        return 130
-    except Exception as exc:
-        if active_run is not None:
-            export_raw(store, output_dir, active_run, config)
-            store.event(active_run, "failed", type(exc).__name__)
-            store.end_run(active_run, "failed", type(exc).__name__)
-        logging.exception("continuous collector failed: %s", type(exc).__name__)
-        return 1
-    finally:
-        await collector.close_continuous(opened)
 
 
 async def _verify_dual_profile(store: StateStore, config: dict[str, Any], profile_name: str) -> None:
@@ -1490,110 +1233,98 @@ async def _verify_dual_profile(store: StateStore, config: dict[str, Any], profil
         raise
 
 
-async def _run_dual_worker(
+async def _run_dual_fetch_worker(
     store: StateStore,
-    output_dir: Path,
     worker_config: dict[str, Any],
     profile_name: str,
+    run_id: int,
+    writer: StreamingDetailWriter,
+    quota: CaptureQuota,
     stop_event: asyncio.Event,
-) -> tuple[int, int, str | None]:
-    """Process the preallocated batches for exactly one authentication profile."""
-    captured_total = 0
-    completed_batches = 0
-    blocker: str | None = None
-    worker = Collector(worker_config, store, 0)
+) -> tuple[int, str | None]:
+    """Stream individually claimed details through one authenticated profile."""
+    worker = Collector(worker_config, store, run_id)
     opened: tuple[Any, Browser, BrowserContext, Page] | None = None
-    active_batch: sqlite3.Row | None = None
+    captured = 0
+    blocker: str | None = None
     try:
         opened = await worker.open()
         page = opened[3]
-        # One protected-page check per worker, then the worker keeps its own
-        # browser/context alive for all of its assigned batches.
         await worker.goto(page, USER_MESSAGE_URL)
-        for batch in store.detail_batches_for_profile(profile_name):
-            if stop_event.is_set():
-                break
-            active_batch = store.begin_detail_batch(int(batch["batch_id"]))
-            worker.run_id = int(active_batch["run_id"])
-            try:
-                captured = await worker.fetch_detail_batch(page, int(active_batch["batch_id"]), stop_event)
-                captured_total += captured
-                if stop_event.is_set():
-                    store.finish_detail_batch(int(active_batch["batch_id"]), "interrupted", "peer_worker_blocked")
-                    export_raw(store, output_dir, worker.run_id, worker_config)
-                    break
-                finished = store.finish_detail_batch(int(active_batch["batch_id"]), "completed", f"captured={captured}")
-                export_raw(store, output_dir, worker.run_id, worker_config)
-                completed_batches += 1
-                logging.info(
-                    "dual batch %s (%s) complete: captured=%s permanent_failed=%s",
-                    finished["batch_number"], profile_name, finished["captured_count"], finished["permanent_failed_count"],
-                )
-            except CollectionBlocked as exc:
-                blocker = str(exc)
-                store.mark_detail_batch_blocked(int(active_batch["batch_id"]), blocker)
-                store.finish_detail_batch(int(active_batch["batch_id"]), "blocked", blocker)
-                export_raw(store, output_dir, worker.run_id, worker_config)
-                stop_event.set()
-                break
-            finally:
-                active_batch = None
+        captured = await worker.fetch_streaming(page, writer, quota, stop_event)
     except CollectionBlocked as exc:
         blocker = str(exc)
         stop_event.set()
     except Exception as exc:
-        blocker = type(exc).__name__
+        blocker = f"{type(exc).__name__}:{exc}"
         stop_event.set()
-        logging.exception("dual worker %s failed: %s", profile_name, blocker)
+        logging.exception("dual fetch worker %s failed", profile_name)
     finally:
         if opened is not None:
             await worker.close(opened)
-    return captured_total, completed_batches, blocker
+    return captured, blocker
 
 
-async def run_dual_existing(args: argparse.Namespace, config: dict[str, Any], store: StateStore, output_dir: Path) -> int:
-    """Fetch all already-discovered URLs with two separately authenticated workers.
-
-    Discovery/search pagination is intentionally absent from this command.  It
-    first converts interrupted work into retryable tasks, allocates all current
-    URLs under an SQLite immediate transaction, and then each browser reads
-    only the batches assigned to its own profile.
-    """
+async def run_dual_fetch(args: argparse.Namespace, config: dict[str, Any], store: StateStore, output_dir: Path) -> int:
+    """Capture up to one shared success limit with two authenticated workers."""
     profile_names = [name.strip() for name in args.profiles.split(",") if name.strip()]
     if len(profile_names) != 2 or len(set(profile_names)) != 2:
         raise ValueError("--profiles must name exactly two distinct profile names")
-    if not args.existing_only:
-        raise ValueError("dual-existing only supports --existing-only; it never discovers URLs")
-    if not 1 <= int(args.batch_size) <= int(config["batch_detail_limit"]):
-        raise ValueError("--batch-size must be between 1 and batch_detail_limit")
+    if int(args.limit) < 1:
+        raise ValueError("--limit must be at least 1")
     if float(args.min_interval) < 1:
         raise ValueError("--min-interval must be at least one second")
     profiles = load_auth_profiles(args.profiles_config, profile_names, config)
     for name in profile_names:
         profiles[name]["min_interval_seconds"] = float(args.min_interval)
-        await _verify_dual_profile(store, profiles[name], name)
-    recovered_batches = store.recover_open_detail_batches()
-    recovered_fetching = store.recover_stale_fetching()
-    allocated = store.allocate_detail_batches(profile_names, int(args.batch_size), float(args.min_interval), config)
-    if not allocated:
-        logging.info("dual-existing: no queued or retryable URLs remain")
-        return 0
-    store.event(None, "dual_batches_allocated", f"batches={len(allocated)};recovered_batches={recovered_batches};recovered_fetching={recovered_fetching}")
-    logging.info("dual-existing allocated %s batches for %s", len(allocated), ",".join(profile_names))
-    stop_event = asyncio.Event()
-    results = await asyncio.gather(
-        *(
-            _run_dual_worker(store, output_dir, profiles[name], name, stop_event)
-            for name in profile_names
-        )
+        try:
+            await _verify_dual_profile(store, profiles[name], name)
+        except CollectionBlocked as exc:
+            logging.error("dual-fetch login check failed for %s: %s", name, exc)
+            return 2
+    recovered = store.recover_stale_fetching()
+    safe_config = {key: value for key, value in config.items() if key != "storage_state_path"}
+    safe_config.update(
+        {
+            "profiles": profile_names,
+            "min_interval_seconds": float(args.min_interval),
+            "limit": int(args.limit),
+        }
     )
-    blockers = [result[2] for result in results if result[2]]
+    run_id = store.start_run("dual-fetch", safe_config)
+    if recovered:
+        store.event(run_id, "stale_fetching_recovered", str(recovered))
+    writer = StreamingDetailWriter(store, output_dir, safe_config)
+    await writer.reconcile()
+    quota = CaptureQuota(int(args.limit))
+    stop_event = asyncio.Event()
+    try:
+        results = await asyncio.gather(
+            *(
+                _run_dual_fetch_worker(
+                    store, profiles[name], name, run_id, writer, quota, stop_event
+                )
+                for name in profile_names
+            )
+        )
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        stop_event.set()
+        await writer.reconcile()
+        store.end_run(run_id, "interrupted", f"captured={quota.captured};manual_interrupt")
+        logging.warning("dual-fetch interrupted; unfinished URLs remain resumable")
+        return 130
+    await writer.reconcile()
+    blockers = [item[1] for item in results if item[1]]
     if blockers:
-        # Keep unfinished assignments recoverable for a later explicit restart.
-        store.recover_open_detail_batches()
-        logging.error("dual-existing stopped safely: %s", "; ".join(blockers))
+        store.end_run(run_id, "blocked", "; ".join(blockers))
+        logging.error("dual-fetch stopped safely: %s", "; ".join(blockers))
         return 2
-    logging.info("dual-existing complete: captured=%s batches=%s", sum(item[0] for item in results), sum(item[1] for item in results))
+    store.end_run(
+        run_id,
+        "completed",
+        f"captured={quota.captured};requested_limit={args.limit};remaining={store.runnable_task_count()}",
+    )
+    logging.info("dual-fetch complete: captured=%s remaining=%s", quota.captured, store.runnable_task_count())
     return 0
 
 
@@ -1711,7 +1442,7 @@ async def run_dual_discover(args: argparse.Namespace, config: dict[str, Any], st
             for name in profile_names
         )
     )
-    export_urls(store, output_dir, run_id, safe_config)
+    export_urls(store, output_dir, safe_config, run_id=run_id)
     raw_count_after = int(store.conn.execute("SELECT COUNT(*) FROM raw_details").fetchone()[0])
     captured_after = int(store.conn.execute("SELECT COUNT(*) FROM tasks WHERE status='captured'").fetchone()[0])
     if (raw_count_before, captured_before) != (raw_count_after, captured_after):
@@ -1753,14 +1484,9 @@ async def run_command(args: argparse.Namespace) -> int:
             return 0
         finally:
             store.close()
-    if args.command == "continuous":
+    if args.command == "dual-fetch":
         try:
-            return await run_continuous(args, config, store, output_dir)
-        finally:
-            store.close()
-    if args.command == "dual-existing":
-        try:
-            return await run_dual_existing(args, config, store, output_dir)
+            return await run_dual_fetch(args, config, store, output_dir)
         finally:
             store.close()
     if args.command == "dual-discover":
@@ -1769,13 +1495,13 @@ async def run_command(args: argparse.Namespace) -> int:
         finally:
             store.close()
     run_id = store.start_run(args.command, config)
+    writer: StreamingDetailWriter | None = None
     try:
-        if args.command == "export-raw":
-            source_run = args.run_id or store.latest_raw_run()
-            if source_run is None:
-                raise ValueError("no raw batch available")
-            export_raw(store, output_dir, source_run, config)
-            store.end_run(run_id, "completed", f"exported_raw_run={source_run}")
+        if args.command == "export":
+            writer = StreamingDetailWriter(store, output_dir, config)
+            detail_count = await writer.reconcile()
+            export_urls(store, output_dir, config)
+            store.end_run(run_id, "completed", f"details={detail_count};urls={len(store.url_rows())}")
             return 0
         recovered = store.recover_stale_fetching()
         if recovered:
@@ -1790,37 +1516,46 @@ async def run_command(args: argparse.Namespace) -> int:
             for keyword in keywords:
                 store.reset_progress(keyword)
                 store.event(run_id, "progress_reset", keyword)
-        limit = int(getattr(args, "limit", None) or config["batch_detail_limit"])
-        if not 1 <= limit <= int(config["batch_detail_limit"]):
-            raise ValueError("--limit 必须在 1 到 batch_detail_limit 之间")
+        limit = int(getattr(args, "limit", 0) or 0)
+        if args.command in ("fetch", "resume") and limit < 1:
+            raise ValueError("--limit must be at least 1")
         if args.command in ("discover", "resume"):
             if args.command == "resume":
                 keywords = store.pending_keywords(keywords)
-            # Do not replay the search UI while a full detail batch is already
-            # waiting.  This keeps successive resume batches from needlessly
-            # revisiting search pages, while the task primary key still protects
-            # against duplicate collection when discovery is later resumed.
             if args.command == "resume" and store.runnable_task_count() >= limit:
                 store.event(run_id, "discovery_deferred", f"runnable_tasks={store.runnable_task_count()};limit={limit}")
-                logging.info("discovery deferred: queued detail batch already available")
+                logging.info("discovery deferred: enough queued detail work is already available")
             else:
                 discovered = await collector.discover(keywords, getattr(args, "page_budget", None))
                 logging.info("discovery complete: %s new global IDs", discovered)
         captured = 0
         if args.command in ("fetch", "resume"):
-            captured = await collector.fetch(limit)
-        export_raw(store, output_dir, run_id, config)
+            writer = StreamingDetailWriter(store, output_dir, config)
+            await writer.reconcile()
+            quota = CaptureQuota(limit)
+            stop_event = asyncio.Event()
+            opened = await collector.open()
+            try:
+                await collector.goto(opened[3], USER_MESSAGE_URL)
+                captured = await collector.fetch_streaming(opened[3], writer, quota, stop_event)
+            finally:
+                await collector.close(opened)
+            await writer.reconcile()
+        if args.command in ("discover", "resume"):
+            export_urls(store, output_dir, config, run_id=run_id)
         store.end_run(run_id, "completed", f"captured={captured}")
         logging.info("run complete: captured=%s", captured)
         return 0
     except CollectionBlocked as exc:
-        export_raw(store, output_dir, run_id, config)
+        if writer is not None:
+            await writer.reconcile()
         store.event(run_id, "blocked", str(exc))
         store.end_run(run_id, "blocked", str(exc))
         logging.error("collection stopped safely: %s", exc)
         return 2
     except Exception as exc:
-        export_raw(store, output_dir, run_id, config)
+        if writer is not None:
+            await writer.reconcile()
         store.end_run(run_id, "failed", type(exc).__name__)
         logging.exception("collector failed: %s", type(exc).__name__)
         return 1
@@ -1831,27 +1566,23 @@ async def run_command(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Blackcat Scraper：iPhone 16 系列公开数据采集器")
     sub = parser.add_subparsers(dest="command", required=True)
-    for command in ("login-check", "discover", "fetch", "resume", "continuous", "dual-existing", "dual-discover", "export-raw", "reset-raw"):
+    for command in ("login-check", "discover", "fetch", "resume", "dual-fetch", "dual-discover", "export", "reset-raw"):
         item = sub.add_parser(command)
         item.add_argument("--config", default="config/blackcat-scraper.local.json")
-        if command in ("discover", "resume", "continuous"):
+        if command in ("discover", "resume"):
             item.add_argument("--keyword", help="只处理一个关键词")
             item.add_argument("--page-budget", type=int, help="本次最多确认的搜索页数；省略则直到该词完成")
             item.add_argument("--reset-progress", action="store_true", help="只重置所选关键词的分页进度；保留已发现候选")
-        if command in ("discover", "fetch", "resume", "continuous"):
+        if command in ("discover", "fetch", "resume"):
             item.add_argument("--headed", dest="headless", action="store_false", default=None)
             item.add_argument("--headless", dest="headless", action="store_true", default=None)
-        if command in ("fetch", "resume", "continuous"):
-            item.add_argument("--limit", type=int, help="本批最多详情数")
-        if command == "continuous":
-            item.add_argument("--detail-batches", type=int, default=5, help="同一浏览器会话最多处理的详情批次数，默认 5")
-            item.add_argument("--existing-only", action="store_true", help="仅抓当前 SQLite 已知 URL；不发现新的搜索结果")
-        if command == "dual-existing":
+        if command in ("fetch", "resume"):
+            item.add_argument("--limit", type=int, required=True, help="本次最多成功写入的详情总数")
+        if command == "dual-fetch":
             item.add_argument("--profiles", required=True, help="two profile names, comma separated")
             item.add_argument("--profiles-config", default="config/browser_profiles.local.json", help="credential-free profile manifest")
-            item.add_argument("--batch-size", type=int, default=100, help="details per SQLite batch (default: 100)")
+            item.add_argument("--limit", type=int, required=True, help="shared successful-detail limit across both accounts")
             item.add_argument("--min-interval", type=float, default=6, help="minimum seconds between requests per account")
-            item.add_argument("--existing-only", action="store_true", help="required: fetch current SQLite URLs only")
             item.add_argument("--headed", dest="headless", action="store_false", default=None)
             item.add_argument("--headless", dest="headless", action="store_true", default=None)
         if command == "dual-discover":
@@ -1861,8 +1592,6 @@ def build_parser() -> argparse.ArgumentParser:
             item.add_argument("--until-complete", action="store_true", help="required: continue until every configured keyword is complete")
             item.add_argument("--headed", dest="headless", action="store_false", default=None)
             item.add_argument("--headless", dest="headless", action="store_true", default=None)
-        if command == "export-raw":
-            item.add_argument("--run-id", type=int, help="重建指定原始 JSONL 批次；默认最近批次")
         if command == "reset-raw":
             item.add_argument("--confirm", action="store_true", help="确认清空详情原始层并重新排队所有保留 URL")
     return parser
