@@ -1,0 +1,20 @@
+{
+  "base_url": "https://tousu.sina.com.cn",
+  "collection_scope_start": "2024-09-09",
+  "keywords": [
+    "iPhone 16", "iPhone16", "苹果16",
+    "iPhone 16 Plus", "iPhone16 Plus", "苹果16 Plus",
+    "iPhone 16 Pro", "iPhone16 Pro", "苹果16 Pro",
+    "iPhone 16 Pro Max", "iPhone16 Pro Max", "苹果16 Pro Max"
+  ],
+  "storage_state_path": "C:/path/to/your/blackcat-control.storage-state.json",
+  "database_path": "data/iphone16_after_sales/collection_state.sqlite3",
+  "output_dir": "data/iphone16_after_sales",
+  "headless": false,
+  "timeout_seconds": 30,
+  "min_interval_seconds": 8,
+  "max_attempts": 3,
+  "circuit_breaker_consecutive_failures": 5,
+  "batch_detail_limit": 100,
+  "stagnant_search_limit": 2
+}

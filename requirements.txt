@@ -1,0 +1,2 @@
+# The batch collector intentionally uses only Python stdlib plus the official browser driver.
+playwright>=1.52,<2

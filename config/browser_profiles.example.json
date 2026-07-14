@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "credential_storage": "Keep cookie and token values outside the repository.",
+  "profiles": [
+    {
+      "name": "blackcat-control",
+      "site": "Blackcat complaint",
+      "profile_path": "C:/path/to/your/playwright-profile/blackcat-control",
+      "storage_state_path": "C:/path/to/your/blackcat-control.storage-state.json",
+      "verification_url": "https://tousu.sina.com.cn/user/message",
+      "single_process_only": true,
+      "site_request_concurrency": 1
+    },
+    {
+      "name": "blackcat-secondary",
+      "site": "Blackcat complaint (secondary login)",
+      "profile_path": "C:/path/to/your/playwright-profile/blackcat-secondary",
+      "storage_state_path": "C:/path/to/your/blackcat-secondary.storage-state.json",
+      "verification_url": "https://tousu.sina.com.cn/user/message",
+      "single_process_only": true,
+      "site_request_concurrency": 1
+    }
+  ]
+}
